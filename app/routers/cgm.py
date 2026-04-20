@@ -6,12 +6,16 @@ Three primary entry points for AI agents:
 * `GET  /users/{user_id}/cgm/dates`      -> dates with sensor data
 * `POST /users/{user_id}/cgm/data`       -> raw `pointList` for chosen dates
                                             (defaults to most recent 3 days)
+* `GET  /users/{user_id}/cgm/all-points` -> raw `pointList` across **every**
+                                            historical sensor in one call
+                                            (parallel fan-out)
 
 Plus thin wrappers for the meal-time analytics card, the active device,
 and the manual finger-prick log.
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from typing import Annotated, Any
 
@@ -124,6 +128,132 @@ async def sensor_report(user_id: str, device_sn: str, ican: IcanDep) -> Any:
 )
 async def sensor_points(user_id: str, device_sn: str, ican: IcanDep) -> Any:
     return await _wrap(ican.get_cgm_sensor_points)(user_id, device_sn)
+
+
+def _parse_date(s: str, field: str) -> datetime:
+    try:
+        return datetime.strptime(s, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(422, f"bad {field}={s!r}, expected YYYY-MM-DD") from None
+
+
+@router.get(
+    "/all-points",
+    summary="Raw pointList across ALL historical sensors (parallel fan-out)",
+    description=(
+        "One-call dump of every CGM raw sample this user ever produced. "
+        "Discovers sensors via `/cgm/devices` then fans out "
+        "`/cgm/sensor/{sn}/points` in parallel. Filter by `since` / `until` "
+        "(YYYY-MM-DD, inclusive) to skip old sensors and trim per-day arrays. "
+        "Failures of individual sensors land in `_errors` and do not fail the "
+        "whole call. Use `include_empty=true` to keep 0-point sensors."
+    ),
+)
+async def all_points(
+    user_id: str,
+    ican: IcanDep,
+    since: str | None = Query(
+        None, description="Drop sensors that ended before this date (YYYY-MM-DD)"
+    ),
+    until: str | None = Query(
+        None, description="Drop sensors that started after this date (YYYY-MM-DD)"
+    ),
+    include_empty: bool = Query(
+        False, description="Keep sensors with 0 points (e.g. failed wears)"
+    ),
+    concurrency: int = Query(
+        4, ge=1, le=16, description="Max parallel sensor fetches"
+    ),
+) -> dict[str, Any]:
+    since_dt = _parse_date(since, "since") if since else None
+    until_dt = _parse_date(until, "until") if until else None
+    if since_dt and until_dt and since_dt > until_dt:
+        raise HTTPException(422, "since must be <= until")
+
+    devices = await _wrap(ican.list_user_cgm_devices)(user_id) or []
+
+    def _in_window(dev: dict[str, Any]) -> bool:
+        end = (dev.get("detection_end") or "")[:10]
+        start = (dev.get("detection_start") or "")[:10]
+        if since_dt and end and end < since_dt.strftime("%Y-%m-%d"):
+            return False
+        if until_dt and start and start > until_dt.strftime("%Y-%m-%d"):
+            return False
+        return True
+
+    selected = [d for d in devices if d.get("device_sn") and _in_window(d)]
+
+    sem = asyncio.Semaphore(concurrency)
+
+    async def _fetch(dev: dict[str, Any]) -> tuple[str, dict[str, Any] | Exception]:
+        sn = dev["device_sn"]
+        async with sem:
+            try:
+                return sn, await ican.get_cgm_sensor_points(user_id, sn)
+            except IcanError as e:
+                return sn, e
+            except Exception as e:  # noqa: BLE001
+                return sn, e
+
+    results = await asyncio.gather(*(_fetch(d) for d in selected))
+
+    errors: dict[str, str] = {}
+    by_sn: dict[str, dict[str, Any]] = {}
+    for sn, res in results:
+        if isinstance(res, Exception):
+            errors[sn] = str(res)
+        else:
+            by_sn[sn] = res
+
+    since_str = since_dt.strftime("%Y-%m-%d") if since_dt else None
+    until_str = until_dt.strftime("%Y-%m-%d") if until_dt else None
+
+    sensors: list[dict[str, Any]] = []
+    grand_total = 0
+    for dev in selected:
+        sn = dev["device_sn"]
+        rep = by_sn.get(sn)
+        if rep is None:
+            continue
+        days = []
+        for d in rep.get("days") or []:
+            date = d.get("date")
+            if since_str and date and date < since_str:
+                continue
+            if until_str and date and date > until_str:
+                continue
+            days.append(d)
+        total_points = sum(len(d.get("points") or []) for d in days)
+        if not include_empty and total_points == 0:
+            continue
+        sensors.append(
+            {
+                "device_sn": sn,
+                "model": dev.get("model"),
+                "status": dev.get("status"),
+                "status_name": dev.get("status_name"),
+                "is_active": dev.get("is_active"),
+                "start_date": rep.get("start_date"),
+                "end_date": rep.get("end_date"),
+                "total_points": total_points,
+                "days": days,
+            }
+        )
+        grand_total += total_points
+
+    sensors.sort(key=lambda s: s.get("start_date") or "", reverse=True)
+
+    return {
+        "user_id": user_id,
+        "since": since_str,
+        "until": until_str,
+        "sensor_count_total": len(devices),
+        "sensor_count_in_window": len(selected),
+        "sensor_count_returned": len(sensors),
+        "total_points": grand_total,
+        "_errors": errors,
+        "sensors": sensors,
+    }
 
 
 @router.get(
