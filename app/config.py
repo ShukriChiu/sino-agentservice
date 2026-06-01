@@ -52,6 +52,11 @@ class Settings(BaseSettings):
 
     log_level: str = Field(default="INFO")
 
+    cors_origins: str = Field(
+        default="http://localhost:5173,http://127.0.0.1:5173",
+        description="Comma-separated browser origins allowed for CORS.",
+    )
+
 
 @lru_cache
 def get_settings() -> Settings:
