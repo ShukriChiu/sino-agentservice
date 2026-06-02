@@ -110,6 +110,14 @@ async def meal_time(user_id: str, ican: IcanDep) -> Any:
 
 
 @router.get(
+    "/detail-time",
+    summary="Active-sensor CGM detail time series (raw upstream)",
+)
+async def detail_time(user_id: str, ican: IcanDep) -> Any:
+    return await _wrap(ican.get_cgm_detail_time)(user_id)
+
+
+@router.get(
     "/sensor/{device_sn}/report",
     summary="Full evaluation report for a specific sensor (active or ended)",
     description=(

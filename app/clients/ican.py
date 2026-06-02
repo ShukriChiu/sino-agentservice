@@ -307,6 +307,16 @@ class IcanClient:
             "/api/sino-health/v1/cgm-analysis/meal-time", userId=user_id
         )
 
+    async def get_cgm_detail_time(self, user_id: str) -> dict[str, Any]:
+        """Active-sensor CGM time series (SPA 'detail' tab).
+
+        Unlike `get_cgm_sensor_report` (evaluation report for ended sensors),
+        this endpoint returns continuous samples while a sensor is still worn.
+        """
+        return await self._get(
+            "/api/sino-health/v1/cgm-report/detail-time", userId=user_id
+        )
+
     async def get_cgm_sensor_report(
         self, user_id: str, device_sn: str
     ) -> dict[str, Any]:
@@ -415,11 +425,11 @@ class IcanClient:
     async def get_cgm_sensor_points(
         self, user_id: str, device_sn: str
     ) -> dict[str, Any]:
-        """Convenience: pull `get_cgm_sensor_report` and extract just the
-        per-day `pointList` arrays (works for active AND ended sensors).
+        """Per-day raw `pointList` for one sensor SN.
 
-        Returns: {device_sn, start_date, end_date, days: [{date, valCnt, tir,
-        tar, tbr, points: [...]} ...], total_points}.
+        Ended sensors: evaluation report (`device-time`) with full history.
+        Active / in-progress sensors: that report is often empty; we fall back
+        to `data-time-date` + `data-time-list` (partial sync only).
         """
         report = await self.get_cgm_sensor_report(user_id, device_sn)
         analysis = (report or {}).get("analysis") or {}
@@ -435,14 +445,102 @@ class IcanClient:
                 "points": d.get("pointList") or [],
             }
             for d in daily
+            if d.get("pointList")
         ]
-        return {
+        total = sum(len(d["points"]) for d in days)
+        if total > 0:
+            return {
+                "device_sn": device_sn,
+                "start_date": report.get("startTime"),
+                "end_date": report.get("endTime"),
+                "days": days,
+                "total_points": total,
+                "source": "sensor_report",
+            }
+
+        return await self._get_cgm_sensor_points_from_dates(
+            user_id, device_sn, report
+        )
+
+    async def _get_cgm_sensor_points_from_dates(
+        self,
+        user_id: str,
+        device_sn: str,
+        report: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Fallback for wearing sensors: pull whatever `data-time-list` exposes."""
+        devices = await self.list_user_cgm_devices(user_id)
+        dev = next(
+            (d for d in (devices or []) if d.get("device_sn") == device_sn),
+            None,
+        )
+        is_active = bool(dev and dev.get("is_active"))
+
+        dates_all = await self.get_cgm_dates(user_id)
+        date_entries = [
+            d for d in (dates_all or []) if d.get("deviceSn") == device_sn
+        ]
+        dates = sorted({d["date"] for d in date_entries if d.get("date")})
+
+        days: list[dict[str, Any]] = []
+        for i in range(0, len(dates), 7):
+            chunk = dates[i : i + 7]
+            batch = await self.get_cgm_data(user_id, chunk)
+            if not batch:
+                for dt in chunk:
+                    one = await self.get_cgm_data(user_id, [dt])
+                    if one:
+                        batch = (batch or []) + list(one)
+                batch = batch or []
+            for day in batch:
+                points = day.get("pointList") or []
+                if not points:
+                    continue
+                days.append(
+                    {
+                        "date": day.get("date"),
+                        "valCnt": day.get("valCnt") or len(points),
+                        "tir": day.get("tir"),
+                        "tar": day.get("tar"),
+                        "tbr": day.get("tbr"),
+                        "points": points,
+                    }
+                )
+
+        days.sort(key=lambda d: d.get("date") or "")
+        total = sum(len(d["points"]) for d in days)
+
+        start = (
+            (dev or {}).get("detection_start")
+            or (report or {}).get("startTime")
+            or (days[0]["date"] if days else "")
+        )
+        end = (dev or {}).get("detection_end") or (report or {}).get("endTime") or ""
+
+        out: dict[str, Any] = {
             "device_sn": device_sn,
-            "start_date": report.get("startTime"),
-            "end_date": report.get("endTime"),
+            "start_date": start,
+            "end_date": end,
             "days": days,
-            "total_points": sum(len(d["points"]) for d in days),
+            "total_points": total,
+            "source": "data_time_list",
+            "is_active": is_active,
         }
+        if is_active:
+            out["partial"] = True
+            if total == 0:
+                out["note"] = (
+                    "佩戴中的传感器尚未生成评估报告，且 iCan 实时接口暂未同步"
+                    "完整 pointList。请查看右侧「最新读数」，或切换至已结束的"
+                    "历史传感器查看完整图谱。"
+                )
+            else:
+                out["note"] = (
+                    "佩戴中的传感器评估报告尚未生成，当前仅展示 iCan 已同步的"
+                    f"部分采样点（{total} 个）。完整连续图谱需等传感器结束监测后"
+                    "生成，或通过 MongoDB/scrm-mcp 查询。"
+                )
+        return out
 
     async def get_glucose_list(
         self, user_id: str, current: int = 1, size: int = 20
